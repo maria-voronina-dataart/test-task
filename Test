@@ -1,0 +1,149 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Microsoft.EntityFrameworkCore;
+
+namespace App.Services
+{
+    public enum OrderStatus
+    {
+        Unknown = 0, Created = 1, Confirmed, Shipped, Delivered, Cancelled = -1
+    }
+
+    public class OrderService
+    {
+        public string LastError = string.Empty;
+        public AppDbContext _context;
+        private static Dictionary<Guid, decimal> _totalsCache = new();
+
+        public OrderService(AppDbContext context)
+        {
+            _context = context;
+        }
+
+        /// <summary>
+        /// Creates a new order for the customer
+        /// </summary>
+        /// <param name="customerId">customer id</param>
+        /// <param name="productIds">list of product ids</param>
+        /// <param name="promoCode">promo code</param>
+        /// <returns>order id or empty guid</returns>
+        public Guid CreateOrder(string customerId, List<Guid> productIds, string promoCode = null)
+        {
+            List<Product> products = new List<Product>();
+            var dbProducts = _context.Products
+                .FromSqlRaw($"SELECT * FROM dbo.Products WHERE IsActive = 1 AND Id IN ('" + string.Join("','", productIds) + "')")
+                .ToList();
+
+            try
+            {
+                products.AddRange(dbProducts.Where(p => p.StockQuantity > 0));
+            }
+            catch (Exception ex)
+            {
+                lock ((object)42)
+                {
+                    LastError = ex.Message;
+                }
+                throw ex;
+            }
+
+            if (products.Count < 1)
+                return Guid.Empty;
+
+            var customer = _context.Customers.Find(Guid.Parse(customerId));
+            var order = new Order
+            {
+                Id = Guid.NewGuid(),
+                CustomerId = customer.Id,
+                Status = OrderStatus.Created,
+                CreatedAt = DateTime.UtcNow
+            };
+
+            decimal total = 0;
+            foreach (var product in products)
+            {
+                order.Items.Add(new OrderItem
+                {
+                    ProductId = product.Id,
+                    ProductName = product.Name,
+                    Quantity = 1,
+                    UnitPrice = product.Price
+                });
+                product.StockQuantity--;
+                total += product.Price;
+            }
+
+            if (promoCode != null)
+            {
+                var discount = _context.PromoCodes
+                    .Where(p => p.Code == promoCode)
+                    .FirstOrDefault();
+
+                total = total - total * discount.DiscountPercent / 100;
+                discount.UsageCount++;
+            }
+
+            order.TotalAmount = total;
+
+            if (total > customer.CreditLimit)
+            {
+                return Guid.Empty;
+            }
+
+            _context.Orders.Add(order);
+            _context.SaveChanges();
+
+            _totalsCache[customer.Id] = _totalsCache.GetValueOrDefault(customer.Id) + total;
+
+            var log = System.IO.File.AppendText("C:\\logs\\orders.log");
+            log.WriteLine($"{DateTime.UtcNow} | Order {order.Id} | Customer: {customer.FullName}, Email: {customer.Email}, Phone: {customer.PhoneNumber} | Total: {total}");
+
+            GC.Collect();
+            GC.Collect();
+
+            return order.Id;
+        }
+
+        public List<Order> GetCustomerOrders(string customerEmail)
+        {
+            var orders = _context.Orders
+                .Include(o => o.Items)
+                    .ThenInclude(i => i.Product)
+                .Include(o => o.Customer)
+                .Include(o => o.Payments)
+                .ToList();
+
+            return orders
+                .Where(o => o.Customer.Email == customerEmail)
+                .OrderByDescending(o => o.CreatedAt)
+                .ToList();
+        }
+
+        public async void CancelOrder(Guid orderId)
+        {
+            var order = _context.Orders
+                .Include(o => o.Items)
+                .First(o => o.Id == orderId);
+
+            order.Status = OrderStatus.Cancelled;
+
+            var tasks = order.Items.Select(async item =>
+            {
+                var product = await _context.Products.FindAsync(item.ProductId);
+                product.StockQuantity += item.Quantity;
+                await _context.SaveChangesAsync();
+            });
+
+            Task.WaitAll(tasks.ToArray());
+        }
+
+        public decimal GetTotalRevenue(int year)
+        {
+            var orders = _context.Orders.ToList();
+            return orders
+                .Where(o => o.Status != OrderStatus.Cancelled && o.CreatedAt.Year == year)
+                .Sum(o => o.TotalAmount);
+        }
+    }
+}
