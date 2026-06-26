@@ -1,3 +1,17 @@
+// ============================================================================
+// Code Review Exercise
+//
+// You are reviewing a pull request from a colleague. This is a service class
+// for an e-commerce application built with .NET 8 and Entity Framework Core.
+//
+// Task: review this code and list all the issues you can find.
+// For each issue, explain: what is wrong, what the impact is,
+// and how you would fix it.
+//
+// Task: review this code and list all the issues you can find.
+// ============================================================================
+// ============================================================================
+
 using System;
 using System.Collections.Generic;
 using System.Linq;
